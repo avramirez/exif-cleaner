@@ -7,3 +7,6 @@
 *.HEIC
 .DS_Store
 PLAN.md
+*.png
+*.PNG
+!icons/*.png

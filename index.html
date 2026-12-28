@@ -4,8 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Blocks all network requests from this page, so photos cannot be sent anywhere. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob: 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
 <title>EXIF Cleaner</title>
+<meta name="theme-color" content="#2563eb">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
 <style>
   :root { color-scheme: light dark; --line: #8884; --soft: #8881; --bad: #c0392b; --ok: #1e8449; --accent: #2563eb; }
   * { box-sizing: border-box; }
@@ -36,16 +39,23 @@
 </head>
 <body>
 <h1>EXIF Cleaner</h1>
-<p class="muted">Inspect and clean JPEG metadata. Everything runs on this device; the image is not recompressed.</p>
+<p class="muted">Inspect and clean JPEG and PNG metadata. Everything runs on this device; the image is not recompressed.</p>
 <p class="muted">Your photos are never uploaded or stored on a server. The tool only removes the metadata you choose and gives you a cleaned copy; your original file is not changed.</p>
 <p class="muted">Open source under the MIT License: <a href="https://github.com/avramirez/exif-cleaner" target="_blank" rel="noopener noreferrer">github.com/avramirez/exif-cleaner</a></p>
 
-<label class="pick">Choose JPEG photos<input id="files" type="file" accept="image/jpeg,.jpg,.jpeg" multiple></label>
+<label class="pick">Choose JPEG or PNG photos<input id="files" type="file" accept="image/jpeg,image/png,.jpg,.jpeg,.png" multiple></label>
 
 <details class="box" id="options">
   <summary>Cleaning options</summary>
   <div id="optlist"></div>
 </details>
+<p class="muted">Supported image types: JPEG (.jpg, .jpeg) and PNG (.png). HEIC is not supported yet.</p>
+
+<div class="box" id="installBox" hidden>
+  <p>Install it on your phone so you can work offline and send photos here from the Share menu.</p>
+  <button class="primary" id="install" hidden>Install app</button>
+  <p class="muted" id="installHelp">No install button? Open your browser menu and choose "Install app" or "Add to Home screen".</p>
+</div>
 
 <div class="row" id="actions" hidden>
   <button id="shareAll" hidden>Share all cleaned</button>
@@ -58,11 +68,11 @@
 const OPTIONS = [
   ['xmp',      true,  'XMP (Lightroom settings, edit history, AI source type)'],
   ['c2pa',     true,  'C2PA Content Credentials (a likely cause of AI labels)'],
-  ['iptc',     true,  'IPTC / Photoshop block (captions, copyright, keywords)'],
-  ['software', true,  'EXIF editing software tags'],
+  ['iptc',     true,  'IPTC / Photoshop data (captions, copyright, keywords)'],
+  ['software', true,  'Editing software tags and PNG modification time'],
   ['gps',      true,  'GPS location'],
   ['thumb',    true,  'EXIF thumbnail (may still show the unedited photo)'],
-  ['comment',  true,  'JPEG comments'],
+  ['comment',  true,  'Comments and other PNG text (including AI prompts)'],
   ['trailing', true,  'Data after the image (HDR gain map, motion video)'],
   ['camera',   false, 'EXIF camera information'],
   ['lens',     false, 'EXIF lens information'],
@@ -382,8 +392,7 @@ function readIcc(segs) {
 }
 
 // Lists the readable parts of the C2PA manifest. This does not verify signatures.
-function readC2pa(segs) {
-  const bytes = concat(segs.map((s, i) => s.data.subarray(i === 0 ? 8 : 16)));
+function readC2pa(bytes) {
   const text = latin1(bytes);
   const found = re => [...new Set(text.match(re) || [])];
   const fields = [{ group: 'C2PA', name: 'Manifest size', value: bytes.length + ' bytes' }];
@@ -397,6 +406,74 @@ function readC2pa(segs) {
   return fields;
 }
 
+/* ---------- PNG ---------- */
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const isPng = b => PNG_SIGNATURE.every((v, i) => b[i] === v);
+// Chunks that affect how the picture looks or plays.
+const PNG_PICTURE = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'cICP', 'mDCv',
+  'cLLi', 'sBIT', 'bKGD', 'hIST', 'pHYs', 'sPLT', 'acTL', 'fcTL', 'fdAT']);
+
+function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c ^= bytes[i];
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const out = new Uint8Array(12 + data.length);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  out.set(data, 8);
+  view.setUint32(8 + data.length, crc32(out.subarray(4, 8 + data.length)));
+  return out;
+}
+
+function textChunk(type, data) {
+  const zero = data.indexOf(0);
+  const keyword = latin1(data, 0, zero);
+  let value;
+  if (type === 'tEXt') value = latin1(data, zero + 1);
+  else if (type === 'zTXt' || data[zero + 1] === 1) value = '(compressed text, ' + data.length + ' bytes)';
+  else {
+    const language = data.indexOf(0, zero + 3);
+    value = utf8(data.subarray(data.indexOf(0, language + 1) + 1));
+  }
+  return { keyword, value };
+}
+
+function parsePng(b) {
+  const segments = [];
+  let i = 8;
+  while (i + 12 <= b.length) {
+    const len = u32(b, i), type = latin1(b, i + 4, i + 8), end = i + 12 + len;
+    if (end > b.length) throw new Error('Damaged PNG: a chunk runs past the end of the file.');
+    const s = { type, start: i, end, data: b.subarray(i + 8, i + 8 + len), kind: 'app' };
+    if (type === 'eXIf') s.kind = 'exif';
+    else if (type === 'caBX') s.kind = 'c2pa';
+    else if (type === 'iCCP') s.kind = 'icc';
+    else if (type === 'tIME') s.kind = 'time';
+    else if (type === 'tEXt' || type === 'zTXt' || type === 'iTXt') {
+      const key = textChunk(type, s.data).keyword;
+      if (key === 'XML:com.adobe.xmp' || /^Raw profile type xmp/i.test(key)) s.kind = 'xmp';
+      else if (/^Raw profile type (exif|APP1)/i.test(key)) s.kind = 'rawexif';
+      else if (/^Raw profile type (iptc|8bim)/i.test(key)) s.kind = 'iptc';
+      else if (key === 'Software') s.kind = 'software';
+      else s.kind = 'comment';
+    } else if (PNG_PICTURE.has(type)) s.kind = 'image';
+    segments.push(s);
+    i = end;
+    if (type === 'IEND') return { segments, end };
+  }
+  throw new Error('Damaged PNG: the end of the image is missing.');
+}
+
+const withExifHeader = data => concat([new Uint8Array([0x45, 0x78, 0x69, 0x66, 0, 0]), data]);
+
 /* ---------- Inspect and clean ---------- */
 
 const AI_SIGNS = [
@@ -406,36 +483,54 @@ const AI_SIGNS = [
 ];
 
 function inspect(bytes) {
-  const jpeg = parseJpeg(bytes);
-  const segments = classify(jpeg.segments);
+  const png = isPng(bytes);
+  const container = png ? parsePng(bytes) : parseJpeg(bytes);
+  const segments = png ? container.segments : classify(container.segments);
   const of = kind => segments.filter(s => s.kind === kind);
-  const trailing = bytes.length - jpeg.end;
+  const trailing = bytes.length - container.end;
   const metadata = segments.filter(s => s.kind !== 'image');
-  const searchable = metadata.map(s => latin1(s.data)).join('\n') + '\n' + latin1(bytes, jpeg.end);
+  const searchable = metadata.map(s => latin1(s.data)).join('\n') + '\n' + latin1(bytes, container.end);
 
   const signs = AI_SIGNS.filter(([needle]) => searchable.includes(needle)).map(([, label]) => label);
   if (of('c2pa').length) signs.push('Contains C2PA Content Credentials');
 
-  const fields = [], problems = [];
+  const fields = [], problems = [], xmp = [];
   const read = (label, fn) => { try { fields.push(...fn()); } catch (e) { problems.push(label + ': ' + e.message); } };
-  of('exif').forEach(s => read('EXIF', () => readExif(s.data)));
-  of('iptc').forEach(s => read('IPTC', () => readIptc(s.data)));
-  if (of('icc').length) read('ICC', () => readIcc(of('icc')));
-  if (of('c2pa').length) read('C2PA', () => readC2pa(of('c2pa')));
-  of('comment').forEach(s => fields.push({ group: 'Comment', name: 'COM', value: utf8(s.data) }));
 
-  const xmp = of('xmp').map(s => utf8(s.data.subarray(29)));
-  const ext = of('xmpext').sort((a, b) => u32(a.data, 71) - u32(b.data, 71));
-  if (ext.length) xmp.push(utf8(concat(ext.map(s => s.data.subarray(75)))));
+  if (png) {
+    of('exif').forEach(s => read('EXIF', () => readExif(withExifHeader(s.data))));
+    of('c2pa').forEach(s => read('C2PA', () => readC2pa(s.data)));
+    for (const s of segments) {
+      if (s.type === 'tEXt' || s.type === 'zTXt' || s.type === 'iTXt') {
+        const { keyword, value } = textChunk(s.type, s.data);
+        if (keyword === 'XML:com.adobe.xmp' && !value.startsWith('(compressed')) xmp.push(value);
+        else fields.push({ group: 'PNG text', name: keyword, value });
+      }
+      if (s.type === 'tIME') fields.push({ group: 'PNG', name: 'Modification time',
+        value: [u16(s.data, 0), s.data[2], s.data[3]].join('-') + ' ' + [s.data[4], s.data[5], s.data[6]].join(':') });
+      if (s.type === 'iCCP') fields.push({ group: 'ICC', name: 'ProfileName', value: latin1(s.data, 0, s.data.indexOf(0)) });
+      if (s.kind !== 'image') fields.push({ group: 'Segments', name: 'Chunk ' + s.type + ' (' + s.kind + ')',
+        value: (s.end - s.start) + ' bytes at ' + s.start });
+    }
+  } else {
+    of('exif').forEach(s => read('EXIF', () => readExif(s.data)));
+    of('iptc').forEach(s => read('IPTC', () => readIptc(s.data)));
+    if (of('icc').length) read('ICC', () => readIcc(of('icc')));
+    if (of('c2pa').length) read('C2PA', () => readC2pa(concat(of('c2pa').map((s, i) => s.data.subarray(i === 0 ? 8 : 16)))));
+    of('comment').forEach(s => fields.push({ group: 'Comment', name: 'COM', value: utf8(s.data) }));
 
-  for (const s of segments) {
-    if (s.kind === 'image') continue;
-    fields.push({ group: 'Segments', name: 'APP/COM 0xFF' + s.marker.toString(16).toUpperCase() + ' (' + s.kind + ')',
-      value: (s.end - s.start) + ' bytes at ' + s.start + ', starts "' + latin1(s.data, 0, 24).replace(/[^\x20-\x7e]/g, '·') + '"' });
+    xmp.push(...of('xmp').map(s => utf8(s.data.subarray(29))));
+    const ext = of('xmpext').sort((a, b) => u32(a.data, 71) - u32(b.data, 71));
+    if (ext.length) xmp.push(utf8(concat(ext.map(s => s.data.subarray(75)))));
+
+    for (const s of metadata) {
+      fields.push({ group: 'Segments', name: 'APP/COM 0xFF' + s.marker.toString(16).toUpperCase() + ' (' + s.kind + ')',
+        value: (s.end - s.start) + ' bytes at ' + s.start + ', starts "' + latin1(s.data, 0, 24).replace(/[^\x20-\x7e]/g, '·') + '"' });
+    }
   }
   if (trailing > 0) fields.push({ group: 'Segments', name: 'Data after end of image', value: trailing + ' bytes' });
 
-  return { jpeg, segments, fields, xmp, signs, problems, trailing, kinds: new Set(segments.map(s => s.kind)) };
+  return { png, container, segments, fields, xmp, signs, problems, trailing, kinds: new Set(segments.map(s => s.kind)) };
 }
 
 // The multi-picture index stores offsets to the extra images; keep them correct after editing.
@@ -453,8 +548,26 @@ function fixMpf(out, mpfStart, oldBase, oldEnd, newEnd) {
   }
 }
 
+function cleanPng(bytes, opts, container) {
+  const remove = {
+    xmp: opts.xmp, c2pa: opts.c2pa, iptc: opts.iptc, icc: opts.icc, comment: opts.comment,
+    software: opts.software, time: opts.software,
+    // A text-encoded EXIF copy cannot be edited field by field, so any EXIF removal drops it whole.
+    rawexif: opts.gps || opts.software || opts.thumb || opts.camera || opts.lens || opts.exposure,
+  };
+  const parts = [bytes.subarray(0, 8)];
+  for (const s of container.segments) {
+    if (remove[s.kind]) continue;
+    if (s.kind === 'exif') parts.push(pngChunk('eXIf', editExif(withExifHeader(s.data), opts).subarray(6)));
+    else parts.push(bytes.subarray(s.start, s.end));
+  }
+  if (!opts.trailing) parts.push(bytes.subarray(container.end));
+  return concat(parts);
+}
+
 function clean(bytes, opts) {
-  const { jpeg, segments } = inspect(bytes);
+  const { png, container, segments } = inspect(bytes);
+  if (png) return cleanPng(bytes, opts, container);
   const remove = {
     xmp: opts.xmp, xmpext: opts.xmp, c2pa: opts.c2pa, iptc: opts.iptc, icc: opts.icc,
     comment: opts.comment, mpf: opts.trailing,
@@ -474,15 +587,15 @@ function clean(bytes, opts) {
   }
   parts.push(new Uint8Array([0xff, 0xd9]));
   const newEnd = length + 2;
-  if (!opts.trailing) parts.push(bytes.subarray(jpeg.end));
+  if (!opts.trailing) parts.push(bytes.subarray(container.end));
   const out = concat(parts);
-  if (mpf) fixMpf(out, mpf.newStart, mpf.oldBase, jpeg.end, newEnd);
+  if (mpf) fixMpf(out, mpf.newStart, mpf.oldBase, container.end, newEnd);
   return out;
 }
 
 // True when the compressed picture and its decoding tables are unchanged.
 function sameImage(a, b) {
-  const picture = bytes => concat(classify(parseJpeg(bytes).segments)
+  const picture = bytes => concat((isPng(bytes) ? parsePng(bytes).segments : classify(parseJpeg(bytes).segments))
     .filter(s => s.kind === 'image').map(s => bytes.subarray(s.start, s.end)));
   const x = picture(a), y = picture(b);
   return x.length === y.length && x.every((v, i) => v === y[i]);
@@ -571,7 +684,7 @@ function viewer(title, report) {
   return root;
 }
 
-const REMOVABLE = { xmp: 'XMP', xmpext: 'Extended XMP', c2pa: 'C2PA', iptc: 'IPTC', icc: 'ICC', comment: 'Comment', exif: 'EXIF', mpf: 'Multi-picture' };
+const REMOVABLE = { xmp: 'XMP', xmpext: 'Extended XMP', c2pa: 'C2PA', iptc: 'IPTC', icc: 'ICC', comment: 'Comment', exif: 'EXIF', mpf: 'Multi-picture', software: 'Software tag', time: 'Modification time', rawexif: 'EXIF (text copy)' };
 const present = r => [...r.kinds].filter(k => REMOVABLE[k]).map(k => REMOVABLE[k]);
 const hasGps = r => r.fields.some(f => f.group === 'GPS');
 
@@ -626,7 +739,9 @@ function run() {
       item.out = clean(item.bytes, opts);
       item.after = inspect(item.out);
       item.intact = sameImage(item.bytes, item.out);
-      item.outFile = new File([item.out], item.file.name.replace(/(\.jpe?g)?$/i, '-clean.jpg'), { type: 'image/jpeg' });
+      const extension = item.before.png ? 'png' : 'jpg';
+      item.outFile = new File([item.out], item.file.name.replace(/(\.(jpe?g|png))?$/i, '-clean.' + extension),
+        { type: item.before.png ? 'image/png' : 'image/jpeg' });
       item.outUrl = URL.createObjectURL(item.outFile);
     } catch (e) {
       item.error = e.message;
@@ -637,16 +752,59 @@ function run() {
   $('shareAll').hidden = !good().length || !canShare(good().map(i => i.outFile));
 }
 
-$('files').onchange = async event => {
-  const files = [...event.target.files];
+async function load(files) {
   if (!files.length) return;
   items.forEach(i => { URL.revokeObjectURL(i.url); if (i.outUrl) URL.revokeObjectURL(i.outUrl); });
   items = await Promise.all(files.map(async file => ({
     file, url: URL.createObjectURL(file), bytes: new Uint8Array(await file.arrayBuffer()),
   })));
   run();
+}
+
+$('files').onchange = async event => {
+  await load([...event.target.files]);
   event.target.value = '';
 };
+
+// Photos sent from the phone's Share menu are handed over by the service worker.
+async function loadShared() {
+  const cache = await caches.open('shared-photos');
+  const files = [];
+  for (const request of await cache.keys()) {
+    const response = await cache.match(request);
+    const blob = await response.blob();
+    files.push(new File([blob], decodeURIComponent(response.headers.get('x-name')), { type: blob.type }));
+    await cache.delete(request);
+  }
+  await load(files);
+}
+
+// Offer installation, except when already running as the installed app or opened as a local file.
+const installed = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+$('installBox').hidden = installed || location.protocol === 'file:';
+let installPrompt = null;
+addEventListener('beforeinstallprompt', event => {
+  event.preventDefault();
+  installPrompt = event;
+  $('install').hidden = false;
+  $('installHelp').hidden = true;
+});
+$('install').onclick = async () => {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  await installPrompt.userChoice;
+  // The browser allows each prompt to be used once.
+  installPrompt = null;
+  $('install').hidden = true;
+  $('installHelp').hidden = false;
+};
+addEventListener('appinstalled', () => { $('installBox').hidden = true; });
+
+// Service workers only work over https or localhost, not from a file opened directly.
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch(e => console.warn('Offline support unavailable:', e));
+  loadShared().catch(e => console.warn('Could not read shared photos:', e));
+}
 
 $('shareAll').onclick = () => share(good().map(i => i.outFile));
 $('saveAll').onclick = () => good().forEach((item, k) =>
