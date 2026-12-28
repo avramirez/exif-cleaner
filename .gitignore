@@ -1,0 +1,9 @@
+# Photos can contain location and other personal data
+*.jpg
+*.jpeg
+*.JPG
+*.JPEG
+*.heic
+*.HEIC
+.DS_Store
+PLAN.md

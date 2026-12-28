@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Blocks all network requests from this page, so photos cannot be sent anywhere. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; base-uri 'none'; form-action 'none'">
+<title>EXIF Cleaner</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --soft: #8881; --bad: #c0392b; --ok: #1e8449; --accent: #2563eb; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 0 auto; padding: 16px; max-width: 760px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p { margin: 4px 0 12px; }
+  .box { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin: 12px 0; }
+  .pick { display: block; text-align: center; border: 2px dashed var(--line); padding: 22px; border-radius: 10px; cursor: pointer; font-weight: 600; }
+  .pick input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  label.opt { display: flex; gap: 10px; padding: 6px 0; align-items: flex-start; }
+  label.opt input { width: 20px; height: 20px; flex: none; margin: 0; }
+  button, a.btn { font: inherit; padding: 9px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--soft); color: inherit; cursor: pointer; text-decoration: none; display: inline-block; }
+  button.primary, a.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+  .head { display: flex; gap: 12px; align-items: center; }
+  .head img { width: 64px; height: 64px; object-fit: cover; border-radius: 8px; flex: none; }
+  .name { font-weight: 600; overflow-wrap: anywhere; }
+  .bad { color: var(--bad); font-weight: 600; }
+  .ok { color: var(--ok); font-weight: 600; }
+  .muted { opacity: .7; font-size: 13px; }
+  details { border-top: 1px solid var(--line); padding: 6px 0; }
+  summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+  .field { display: grid; grid-template-columns: minmax(90px, 34%) 1fr auto; gap: 8px; padding: 4px 0; border-top: 1px solid var(--soft); font-size: 13px; }
+  .field div { overflow-wrap: anywhere; white-space: pre-wrap; min-width: 0; }
+  .field button { padding: 2px 8px; font-size: 12px; align-self: start; }
+</style>
+</head>
+<body>
+<h1>EXIF Cleaner</h1>
+<p class="muted">Inspect and clean JPEG metadata. Everything runs on this device; the image is not recompressed.</p>
+
+<label class="pick">Choose JPEG photos<input id="files" type="file" accept="image/jpeg,.jpg,.jpeg" multiple></label>
+
+<details class="box" id="options">
+  <summary>Cleaning options</summary>
+  <div id="optlist"></div>
+</details>
+
+<div class="row" id="actions" hidden>
+  <button id="shareAll" hidden>Share all cleaned</button>
+  <button id="saveAll">Download all cleaned</button>
+</div>
+<div id="results"></div>
+
+<script id="core">
+'use strict';
+const OPTIONS = [
+  ['xmp',      true,  'XMP (Lightroom settings, edit history, AI source type)'],
+  ['c2pa',     true,  'C2PA Content Credentials (a likely cause of AI labels)'],
+  ['iptc',     true,  'IPTC / Photoshop block (captions, copyright, keywords)'],
+  ['software', true,  'EXIF editing software tags'],
+  ['gps',      true,  'GPS location'],
+  ['thumb',    true,  'EXIF thumbnail (may still show the unedited photo)'],
+  ['comment',  true,  'JPEG comments'],
+  ['trailing', true,  'Data after the image (HDR gain map, motion video)'],
+  ['camera',   false, 'EXIF camera information'],
+  ['lens',     false, 'EXIF lens information'],
+  ['exposure', false, 'Exposure settings'],
+  ['icc',      false, 'ICC color profile (removing it can shift colors)'],
+];
+
+const TAG_GROUPS = {
+  software: [0x000b, 0x0131, 0x013c],
+  camera:   [0x010f, 0x0110, 0x927c, 0xa430, 0xa431],
+  lens:     [0xa432, 0xa433, 0xa434, 0xa435],
+  exposure: [0x829a, 0x829d, 0x8822, 0x8827, 0x8830, 0x8832, 0x9201, 0x9202, 0x9203, 0x9204,
+             0x9205, 0x9207, 0x9208, 0x9209, 0x920a, 0xa402, 0xa403, 0xa404, 0xa405, 0xa406],
+};
+
+const EXIF_NAMES = {
+  0x000b:'ProcessingSoftware', 0x010e:'ImageDescription', 0x010f:'Make', 0x0110:'Model', 0x0112:'Orientation',
+  0x011a:'XResolution', 0x011b:'YResolution', 0x0128:'ResolutionUnit', 0x0131:'Software', 0x0132:'DateTime',
+  0x013b:'Artist', 0x013c:'HostComputer', 0x0213:'YCbCrPositioning', 0x8298:'Copyright', 0x829a:'ExposureTime',
+  0x829d:'FNumber', 0x8769:'ExifIFDPointer', 0x8822:'ExposureProgram', 0x8825:'GPSIFDPointer', 0x8827:'ISO',
+  0x8830:'SensitivityType', 0x8832:'RecommendedExposureIndex', 0x9000:'ExifVersion', 0x9003:'DateTimeOriginal',
+  0x9004:'DateTimeDigitized', 0x9010:'OffsetTime', 0x9011:'OffsetTimeOriginal', 0x9012:'OffsetTimeDigitized',
+  0x9101:'ComponentsConfiguration', 0x9201:'ShutterSpeedValue', 0x9202:'ApertureValue', 0x9203:'BrightnessValue',
+  0x9204:'ExposureCompensation', 0x9205:'MaxApertureValue', 0x9206:'SubjectDistance', 0x9207:'MeteringMode',
+  0x9208:'LightSource', 0x9209:'Flash', 0x920a:'FocalLength', 0x927c:'MakerNote', 0x9286:'UserComment',
+  0x9290:'SubSecTime', 0x9291:'SubSecTimeOriginal', 0x9292:'SubSecTimeDigitized', 0xa000:'FlashpixVersion',
+  0xa001:'ColorSpace', 0xa002:'PixelXDimension', 0xa003:'PixelYDimension', 0xa005:'InteroperabilityIFDPointer',
+  0xa20e:'FocalPlaneXResolution', 0xa20f:'FocalPlaneYResolution', 0xa210:'FocalPlaneResolutionUnit',
+  0xa217:'SensingMethod', 0xa300:'FileSource', 0xa301:'SceneType', 0xa401:'CustomRendered', 0xa402:'ExposureMode',
+  0xa403:'WhiteBalance', 0xa404:'DigitalZoomRatio', 0xa405:'FocalLengthIn35mmFilm', 0xa406:'SceneCaptureType',
+  0xa408:'Contrast', 0xa409:'Saturation', 0xa40a:'Sharpness', 0xa40c:'SubjectDistanceRange',
+  0xa420:'ImageUniqueID', 0xa430:'CameraOwnerName', 0xa431:'BodySerialNumber', 0xa432:'LensSpecification',
+  0xa433:'LensMake', 0xa434:'LensModel', 0xa435:'LensSerialNumber',
+};
+const GPS_NAMES = ['GPSVersionID','GPSLatitudeRef','GPSLatitude','GPSLongitudeRef','GPSLongitude','GPSAltitudeRef',
+  'GPSAltitude','GPSTimeStamp','GPSSatellites','GPSStatus','GPSMeasureMode','GPSDOP','GPSSpeedRef','GPSSpeed',
+  'GPSTrackRef','GPSTrack','GPSImgDirectionRef','GPSImgDirection','GPSMapDatum','GPSDestLatitudeRef',
+  'GPSDestLatitude','GPSDestLongitudeRef','GPSDestLongitude','GPSDestBearingRef','GPSDestBearing',
+  'GPSDestDistanceRef','GPSDestDistance','GPSProcessingMethod','GPSAreaInformation','GPSDateStamp',
+  'GPSDifferential','GPSHPositioningError'];
+const TYPE_SIZE = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4];
+
+const latin1 = (b, from = 0, to = b.length) => {
+  let s = '';
+  for (let i = from; i < Math.min(to, b.length); i += 8192) {
+    s += String.fromCharCode.apply(null, b.subarray(i, Math.min(i + 8192, to, b.length)));
+  }
+  return s;
+};
+const utf8 = b => new TextDecoder().decode(b);
+const u16 = (b, o) => (b[o] << 8) | b[o + 1];
+const u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+const concat = parts => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+};
+
+/* ---------- JPEG structure ---------- */
+
+// Splits a JPEG into segments. `end` is the offset just past the end-of-image marker.
+function parseJpeg(b) {
+  if (b[0] !== 0xff || b[1] !== 0xd8) throw new Error('Not a JPEG file.');
+  const segments = [];
+  let i = 2;
+  while (i < b.length) {
+    if (b[i] !== 0xff) throw new Error('Damaged JPEG: unexpected data at byte ' + i + '.');
+    let m = i + 1;
+    while (b[m] === 0xff) m++;
+    const marker = b[m];
+    if (marker === 0xd9) return { segments, end: m + 1 };
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      segments.push({ marker, start: i, end: m + 1, data: b.subarray(m + 1, m + 1) });
+      i = m + 1;
+      continue;
+    }
+    const len = u16(b, m + 1);
+    let end = m + 1 + len;
+    if (len < 2 || end > b.length) throw new Error('Damaged JPEG: a segment runs past the end of the file.');
+    const data = b.subarray(m + 3, end);
+    if (marker === 0xda) {
+      // Compressed image data follows the scan header, up to the next real marker.
+      while (end < b.length - 1 &&
+             !(b[end] === 0xff && b[end + 1] !== 0x00 && b[end + 1] !== 0xff && (b[end + 1] < 0xd0 || b[end + 1] > 0xd7))) end++;
+      if (end >= b.length - 1) end = b.length;
+    }
+    segments.push({ marker, start: i, end, data });
+    i = end;
+  }
+  return { segments, end: b.length };
+}
+
+function classify(segments) {
+  const c2paBoxes = new Set();
+  for (const s of segments) {
+    if (s.marker === 0xeb && latin1(s.data, 0, 2) === 'JP' && latin1(s.data).includes('c2pa')) c2paBoxes.add(u16(s.data, 2));
+  }
+  for (const s of segments) {
+    const head = latin1(s.data, 0, 40);
+    const m = s.marker;
+    if (m === 0xe1 && head.startsWith('Exif\0')) s.kind = 'exif';
+    else if (m === 0xe1 && head.startsWith('http://ns.adobe.com/xap/1.0/\0')) s.kind = 'xmp';
+    else if (m === 0xe1 && head.startsWith('http://ns.adobe.com/xmp/extension/\0')) s.kind = 'xmpext';
+    else if (m === 0xed && head.startsWith('Photoshop 3.0\0')) s.kind = 'iptc';
+    else if (m === 0xeb && head.startsWith('JP') && c2paBoxes.has(u16(s.data, 2))) s.kind = 'c2pa';
+    else if (m === 0xe2 && head.startsWith('ICC_PROFILE\0')) s.kind = 'icc';
+    else if (m === 0xe2 && head.startsWith('MPF\0')) s.kind = 'mpf';
+    else if (m === 0xfe) s.kind = 'comment';
+    else if (m >= 0xe0 && m <= 0xef) s.kind = 'app';
+    else s.kind = 'image';
+  }
+  return segments;
+}
+
+/* ---------- EXIF (TIFF structure) ---------- */
+
+function tiffReader(t) {
+  const order = latin1(t, 0, 2);
+  if (order !== 'II' && order !== 'MM') throw new Error('Unreadable EXIF block.');
+  const le = order === 'II';
+  const view = new DataView(t.buffer, t.byteOffset, t.byteLength);
+  return {
+    le, view,
+    r16: o => view.getUint16(o, le),
+    r32: o => view.getUint32(o, le),
+    w16: (o, v) => view.setUint16(o, v, le),
+    w32: (o, v) => view.setUint32(o, v, le),
+  };
+}
+
+function ifdEntries(t, r, ifd) {
+  if (!ifd || ifd + 2 > t.length) return [];
+  const count = r.r16(ifd);
+  const out = [];
+  for (let k = 0; k < count; k++) {
+    const at = ifd + 2 + k * 12;
+    if (at + 12 > t.length) throw new Error('Unreadable EXIF block.');
+    const type = r.r16(at + 2), n = r.r32(at + 4);
+    const size = (TYPE_SIZE[type] || 1) * n;
+    out.push({ at, tag: r.r16(at), type, n, size, valueAt: size <= 4 ? at + 8 : r.r32(at + 8) });
+  }
+  return out;
+}
+
+function formatValue(t, r, e) {
+  const o = e.valueAt;
+  if (o + e.size > t.length) return '(points outside the EXIF block)';
+  const bytes = t.subarray(o, o + e.size);
+  if (e.type === 2) return utf8(bytes).replace(/\0+$/, '');
+  if (e.tag === 0x927c) return '(' + e.size + ' bytes, maker specific)';
+  if (e.type === 1 || e.type === 7) {
+    if (e.tag === 0x9286) return latin1(bytes, 8).replace(/\0/g, '');
+    const text = latin1(bytes);
+    if (/^[\x20-\x7e]+\0*$/.test(text)) return text.replace(/\0+$/, '');
+    if (e.size > 32) return '(' + e.size + ' bytes)';
+    return Array.from(bytes).join(' ');
+  }
+  const v = r.view, le = r.le, out = [];
+  for (let k = 0; k < Math.min(e.n, 32); k++) {
+    const p = o + k * TYPE_SIZE[e.type];
+    if (e.type === 3) out.push(v.getUint16(p, le));
+    else if (e.type === 4) out.push(v.getUint32(p, le));
+    else if (e.type === 8) out.push(v.getInt16(p, le));
+    else if (e.type === 9) out.push(v.getInt32(p, le));
+    else if (e.type === 11) out.push(v.getFloat32(p, le));
+    else if (e.type === 12) out.push(v.getFloat64(p, le));
+    else if (e.type === 5 || e.type === 10) {
+      const num = e.type === 5 ? v.getUint32(p, le) : v.getInt32(p, le);
+      const den = e.type === 5 ? v.getUint32(p + 4, le) : v.getInt32(p + 4, le);
+      if (e.tag === 0x829a && num && den > num) out.push('1/' + Math.round(den / num) + ' s');
+      else out.push(den ? +(num / den).toFixed(6) : num + '/0');
+    } else return '(' + e.size + ' bytes)';
+  }
+  return out.join(', ') + (e.n > 32 ? ' …' : '');
+}
+
+// Returns [{group, name, value}] for every tag in an EXIF segment.
+function readExif(seg) {
+  const t = seg.subarray(6);
+  const r = tiffReader(t);
+  const fields = [], seen = new Set();
+  const walk = (ifd, group) => {
+    if (!ifd || seen.has(ifd)) return;
+    seen.add(ifd);
+    for (const e of ifdEntries(t, r, ifd)) {
+      const name = (group === 'GPS' ? GPS_NAMES[e.tag] : EXIF_NAMES[e.tag]) ||
+                   'Tag 0x' + e.tag.toString(16).padStart(4, '0');
+      if (e.tag === 0x8769) walk(r.r32(e.at + 8), 'Exif');
+      else if (e.tag === 0x8825) walk(r.r32(e.at + 8), 'GPS');
+      else if (e.tag === 0xa005) walk(r.r32(e.at + 8), 'Interop');
+      else fields.push({ group, name, tag: e.tag, value: formatValue(t, r, e) });
+    }
+  };
+  const ifd0 = r.r32(4);
+  walk(ifd0, 'Image');
+  const next = ifd0 + 2 + r.r16(ifd0) * 12;
+  if (next + 4 <= t.length) walk(r.r32(next), 'Thumbnail');
+  return fields;
+}
+
+// Edits a copy of the EXIF segment in place. Nothing moves except directory entries,
+// so maker notes and other offsets stay valid. Removed values are overwritten with zeros.
+function editExif(seg, opts) {
+  const copy = seg.slice();
+  const t = copy.subarray(6);
+  const r = tiffReader(t);
+  const drop = new Set();
+  for (const group in TAG_GROUPS) if (opts[group]) TAG_GROUPS[group].forEach(tag => drop.add(tag));
+  const seen = new Set();
+
+  const wipeValue = e => { if (e.size > 4 && e.valueAt + e.size <= t.length) t.fill(0, e.valueAt, e.valueAt + e.size); };
+  const wipeIfd = ifd => {
+    if (!ifd || ifd + 2 > t.length) return;
+    const entries = ifdEntries(t, r, ifd);
+    entries.forEach(wipeValue);
+    t.fill(0, ifd, Math.min(ifd + 2 + entries.length * 12 + 4, t.length));
+  };
+  const walk = ifd => {
+    if (!ifd || seen.has(ifd) || ifd + 2 > t.length) return;
+    seen.add(ifd);
+    const entries = ifdEntries(t, r, ifd);
+    const kept = [];
+    for (const e of entries) {
+      if (e.tag === 0x8825 && opts.gps) { wipeIfd(r.r32(e.at + 8)); continue; }
+      if (drop.has(e.tag)) { wipeValue(e); continue; }
+      if (e.tag === 0x8769 || e.tag === 0xa005) walk(r.r32(e.at + 8));
+      kept.push(t.slice(e.at, e.at + 12));
+    }
+    if (kept.length === entries.length) return;
+    const oldEnd = ifd + 2 + entries.length * 12;
+    const next = oldEnd + 4 <= t.length ? r.r32(oldEnd) : 0;
+    r.w16(ifd, kept.length);
+    kept.forEach((bytes, k) => t.set(bytes, ifd + 2 + k * 12));
+    const newEnd = ifd + 2 + kept.length * 12;
+    t.fill(0, newEnd, Math.min(oldEnd + 4, t.length));
+    if (newEnd + 4 <= t.length) r.w32(newEnd, next);
+  };
+
+  const ifd0 = r.r32(4);
+  walk(ifd0);
+  const nextAt = ifd0 + 2 + r.r16(ifd0) * 12;
+  const ifd1 = nextAt + 4 <= t.length ? r.r32(nextAt) : 0;
+  if (ifd1 && opts.thumb) {
+    const entries = ifdEntries(t, r, ifd1);
+    const offset = entries.find(e => e.tag === 0x0201), length = entries.find(e => e.tag === 0x0202);
+    if (offset && length) {
+      const from = r.r32(offset.at + 8), len = r.r32(length.at + 8);
+      if (from + len <= t.length) t.fill(0, from, from + len);
+    }
+    wipeIfd(ifd1);
+    r.w32(nextAt, 0);
+  } else {
+    walk(ifd1);
+  }
+  return copy;
+}
+
+/* ---------- IPTC, ICC, C2PA ---------- */
+
+const IPTC_NAMES = { 5:'ObjectName', 15:'Category', 25:'Keywords', 40:'SpecialInstructions', 55:'DateCreated',
+  60:'TimeCreated', 80:'Byline', 85:'BylineTitle', 90:'City', 95:'ProvinceState', 101:'Country',
+  105:'Headline', 110:'Credit', 115:'Source', 116:'CopyrightNotice', 120:'Caption', 122:'CaptionWriter' };
+
+function readIptc(seg) {
+  const fields = [];
+  let p = 14;
+  while (p + 12 <= seg.length && latin1(seg, p, p + 4) === '8BIM') {
+    const id = u16(seg, p + 4);
+    const nameLen = seg[p + 6];
+    p += 6 + ((nameLen + 2) & ~1);
+    const size = u32(seg, p);
+    p += 4;
+    const res = seg.subarray(p, p + size);
+    if (id === 0x0404) {
+      let q = 0;
+      while (q + 5 <= res.length && res[q] === 0x1c) {
+        const record = res[q + 1], set = res[q + 2], len = u16(res, q + 3);
+        const value = res.subarray(q + 5, q + 5 + len);
+        const name = (record === 2 && IPTC_NAMES[set]) || record + ':' + set;
+        fields.push({ group: 'IPTC', name, value: record === 2 && set !== 0 ? utf8(value) : Array.from(value).join(' ') });
+        q += 5 + len;
+      }
+    } else {
+      fields.push({ group: 'Photoshop', name: 'Resource 0x' + id.toString(16).padStart(4, '0'), value: '(' + size + ' bytes)' });
+    }
+    p += (size + 1) & ~1;
+  }
+  return fields;
+}
+
+function readIcc(segs) {
+  const p = concat([...segs].sort((a, b) => a.data[12] - b.data[12]).map(s => s.data.subarray(14)));
+  if (p.length < 132) return [{ group: 'ICC', name: 'Profile', value: '(' + p.length + ' bytes)' }];
+  const fields = [
+    { group: 'ICC', name: 'ProfileSize', value: p.length + ' bytes' },
+    { group: 'ICC', name: 'Version', value: p[8] + '.' + (p[9] >> 4) },
+    { group: 'ICC', name: 'DeviceClass', value: latin1(p, 12, 16) },
+    { group: 'ICC', name: 'ColorSpace', value: latin1(p, 16, 20) },
+  ];
+  const count = u32(p, 128);
+  for (let k = 0; k < count && 132 + k * 12 + 12 <= p.length; k++) {
+    const e = 132 + k * 12;
+    const sig = latin1(p, e, e + 4);
+    if (sig !== 'desc' && sig !== 'cprt') continue;
+    const off = u32(p, e + 4), type = latin1(p, off, off + 4);
+    let value = '';
+    if (type === 'desc') value = latin1(p, off + 12, off + 12 + u32(p, off + 8));
+    else if (type === 'text') value = latin1(p, off + 8, off + u32(p, e + 8));
+    else if (type === 'mluc') {
+      const len = u32(p, off + 20), at = off + u32(p, off + 24);
+      for (let i = 0; i + 1 < len; i += 2) value += String.fromCharCode(u16(p, at + i));
+    }
+    fields.push({ group: 'ICC', name: sig === 'desc' ? 'Description' : 'Copyright', value: value.replace(/\0+$/, '') });
+  }
+  return fields;
+}
+
+// Lists the readable parts of the C2PA manifest. This does not verify signatures.
+function readC2pa(segs) {
+  const bytes = concat(segs.map((s, i) => s.data.subarray(i === 0 ? 8 : 16)));
+  const text = latin1(bytes);
+  const found = re => [...new Set(text.match(re) || [])];
+  const fields = [{ group: 'C2PA', name: 'Manifest size', value: bytes.length + ' bytes' }];
+  const add = (name, list) => list.length && fields.push({ group: 'C2PA', name, value: list.join('\n') });
+  add('Manifest IDs', found(/urn:(?:c2pa|uuid):[0-9a-fA-F-]{36}/g));
+  add('Assertions', found(/c2pa\.(?:actions|hash|ingredient|thumbnail|metadata|soft-binding|training-mining)[\w.-]*/g));
+  add('Actions', found(/c2pa\.(?:created|edited|opened|placed|cropped|resized|removed|repackaged|transcoded|converted|color_adjustments|filtered|drawing|orientation|published|unknown)\b/g));
+  add('Digital source types', found(/https?:\/\/cv\.iptc\.org\/newscodes\/digitalsourcetype\/\w+/g));
+  add('Software mentioned', found(/(?:Adobe[ _])?(?:Lightroom|Photoshop|Firefly)[ \w./()]{0,40}/g));
+  add('All readable text', [found(/[\x20-\x7e]{6,}/g).join('\n').slice(0, 6000)]);
+  return fields;
+}
+
+/* ---------- Inspect and clean ---------- */
+
+const AI_SIGNS = [
+  ['compositeWithTrainedAlgorithmicMedia', 'Marked as edited with generative AI (IPTC source type)'],
+  ['/trainedAlgorithmicMedia', 'Marked as AI generated (IPTC source type)'],
+  ['compositeSynthetic', 'Marked as a synthetic composite (IPTC source type)'],
+];
+
+function inspect(bytes) {
+  const jpeg = parseJpeg(bytes);
+  const segments = classify(jpeg.segments);
+  const of = kind => segments.filter(s => s.kind === kind);
+  const trailing = bytes.length - jpeg.end;
+  const metadata = segments.filter(s => s.kind !== 'image');
+  const searchable = metadata.map(s => latin1(s.data)).join('\n') + '\n' + latin1(bytes, jpeg.end);
+
+  const signs = AI_SIGNS.filter(([needle]) => searchable.includes(needle)).map(([, label]) => label);
+  if (of('c2pa').length) signs.push('Contains C2PA Content Credentials');
+
+  const fields = [], problems = [];
+  const read = (label, fn) => { try { fields.push(...fn()); } catch (e) { problems.push(label + ': ' + e.message); } };
+  of('exif').forEach(s => read('EXIF', () => readExif(s.data)));
+  of('iptc').forEach(s => read('IPTC', () => readIptc(s.data)));
+  if (of('icc').length) read('ICC', () => readIcc(of('icc')));
+  if (of('c2pa').length) read('C2PA', () => readC2pa(of('c2pa')));
+  of('comment').forEach(s => fields.push({ group: 'Comment', name: 'COM', value: utf8(s.data) }));
+
+  const xmp = of('xmp').map(s => utf8(s.data.subarray(29)));
+  const ext = of('xmpext').sort((a, b) => u32(a.data, 71) - u32(b.data, 71));
+  if (ext.length) xmp.push(utf8(concat(ext.map(s => s.data.subarray(75)))));
+
+  for (const s of segments) {
+    if (s.kind === 'image') continue;
+    fields.push({ group: 'Segments', name: 'APP/COM 0xFF' + s.marker.toString(16).toUpperCase() + ' (' + s.kind + ')',
+      value: (s.end - s.start) + ' bytes at ' + s.start + ', starts "' + latin1(s.data, 0, 24).replace(/[^\x20-\x7e]/g, '·') + '"' });
+  }
+  if (trailing > 0) fields.push({ group: 'Segments', name: 'Data after end of image', value: trailing + ' bytes' });
+
+  return { jpeg, segments, fields, xmp, signs, problems, trailing, kinds: new Set(segments.map(s => s.kind)) };
+}
+
+// The multi-picture index stores offsets to the extra images; keep them correct after editing.
+function fixMpf(out, mpfStart, oldBase, oldEnd, newEnd) {
+  const base = mpfStart + 8;
+  const t = out.subarray(base);
+  const r = tiffReader(t);
+  const table = ifdEntries(t, r, r.r32(4)).find(e => e.tag === 0xb002);
+  if (!table) return;
+  for (let k = 0; k * 16 < table.size; k++) {
+    const at = table.valueAt + k * 16;
+    const offset = r.r32(at + 8);
+    if (offset === 0) r.w32(at + 4, newEnd);
+    else r.w32(at + 8, oldBase + offset - oldEnd + newEnd - base);
+  }
+}
+
+function clean(bytes, opts) {
+  const { jpeg, segments } = inspect(bytes);
+  const remove = {
+    xmp: opts.xmp, xmpext: opts.xmp, c2pa: opts.c2pa, iptc: opts.iptc, icc: opts.icc,
+    comment: opts.comment, mpf: opts.trailing,
+  };
+  const parts = [bytes.subarray(0, 2)];
+  let length = 2, mpf = null;
+  for (const s of segments) {
+    if (remove[s.kind]) continue;
+    let part = bytes.subarray(s.start, s.end);
+    if (s.kind === 'exif') {
+      const header = s.end - s.start - s.data.length;
+      part = concat([bytes.subarray(s.start, s.start + header), editExif(s.data, opts)]);
+    }
+    if (s.kind === 'mpf') mpf = { newStart: length, oldBase: s.end - s.data.length + 4 };
+    parts.push(part);
+    length += part.length;
+  }
+  parts.push(new Uint8Array([0xff, 0xd9]));
+  const newEnd = length + 2;
+  if (!opts.trailing) parts.push(bytes.subarray(jpeg.end));
+  const out = concat(parts);
+  if (mpf) fixMpf(out, mpf.newStart, mpf.oldBase, jpeg.end, newEnd);
+  return out;
+}
+
+// True when the compressed picture and its decoding tables are unchanged.
+function sameImage(a, b) {
+  const picture = bytes => concat(classify(parseJpeg(bytes).segments)
+    .filter(s => s.kind === 'image').map(s => bytes.subarray(s.start, s.end)));
+  const x = picture(a), y = picture(b);
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
+</script>
+
+<script id="ui">
+'use strict';
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter(c => c !== null && c !== false && c !== undefined));
+  return node;
+};
+
+let items = [];
+
+for (const [key, on, label] of OPTIONS) {
+  const box = el('input', { type: 'checkbox', checked: on, id: 'opt-' + key, onchange: () => run() });
+  $('optlist').append(el('label', { className: 'opt' }, box, el('span', {}, 'Remove: ' + label)));
+}
+const options = () => Object.fromEntries(OPTIONS.map(([key]) => [key, $('opt-' + key).checked]));
+
+function xmpFields(packets) {
+  const RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+  const fields = [];
+  for (const packet of packets) {
+    const doc = new DOMParser().parseFromString(packet.replace(/\0+$/, ''), 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) { fields.push({ group: 'XMP', name: 'Raw packet', value: packet }); continue; }
+    for (const desc of doc.getElementsByTagNameNS(RDF, 'Description')) {
+      if (desc.parentNode.localName !== 'RDF') continue;
+      for (const a of desc.attributes) {
+        if (a.prefix === 'xmlns' || a.namespaceURI === RDF) continue;
+        fields.push({ group: 'XMP', name: a.name, value: a.value });
+      }
+      for (const child of desc.children) {
+        const leaves = [...child.getElementsByTagName('*')].filter(n => !n.children.length);
+        const value = !child.children.length ? child.textContent :
+          leaves.map(n => n.localName === 'li' ? n.textContent || attrs(n) : n.nodeName + ': ' + n.textContent).join('\n') ||
+          [...child.getElementsByTagName('*')].map(attrs).join('\n');
+        fields.push({ group: 'XMP', name: child.nodeName, value: value || attrs(child) });
+      }
+    }
+  }
+  return fields;
+}
+const attrs = n => [...n.attributes].filter(a => a.prefix !== 'xmlns').map(a => a.name + ': ' + a.value).join(', ');
+
+function copyText(text, button) {
+  const done = ok => { button.textContent = ok ? 'Copied' : 'Failed'; setTimeout(() => button.textContent = 'Copy', 1200); };
+  const fallback = () => {
+    const area = el('textarea', { value: text });
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    done(ok);
+  };
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done(true), fallback);
+  else fallback();
+}
+
+function viewer(title, report) {
+  const all = [...report.fields, ...xmpFields(report.xmp)];
+  const groups = new Map();
+  for (const f of all) (groups.get(f.group) || groups.set(f.group, []).get(f.group)).push(f);
+  const root = el('details', {}, el('summary', {}, title + ' (' + all.length + ' fields)'));
+  const copyAll = el('button', { textContent: 'Copy' });
+  copyAll.onclick = () => copyText(all.map(f => '[' + f.group + '] ' + f.name + ' = ' + f.value).join('\n'), copyAll);
+  root.append(el('div', { className: 'row' }, el('span', {}, 'Copy everything:'), copyAll));
+  for (const [group, fields] of groups) {
+    const section = el('details', {}, el('summary', {}, group + ' (' + fields.length + ')'));
+    // Rows are built on first open, which keeps large Lightroom files responsive on phones.
+    section.addEventListener('toggle', () => {
+      if (!section.open || section.childElementCount > 1) return;
+      for (const f of fields) {
+        const value = String(f.value);
+        const button = el('button', { textContent: 'Copy' });
+        button.onclick = () => copyText(value, button);
+        section.append(el('div', { className: 'field' }, el('div', {}, f.name),
+          el('div', {}, value.length > 2000 ? value.slice(0, 2000) + ' …' : value), button));
+      }
+    });
+    root.append(section);
+  }
+  return root;
+}
+
+const REMOVABLE = { xmp: 'XMP', xmpext: 'Extended XMP', c2pa: 'C2PA', iptc: 'IPTC', icc: 'ICC', comment: 'Comment', exif: 'EXIF', mpf: 'Multi-picture' };
+const present = r => [...r.kinds].filter(k => REMOVABLE[k]).map(k => REMOVABLE[k]);
+const hasGps = r => r.fields.some(f => f.group === 'GPS');
+
+function card(item) {
+  const node = el('div', { className: 'box' });
+  const head = el('div', { className: 'head' }, el('img', { src: item.url, alt: '' }),
+    el('div', {}, el('div', { className: 'name' }, item.file.name)));
+  node.append(head);
+  if (item.error) { node.append(el('p', { className: 'bad' }, item.error)); return node; }
+
+  const { before, after, out } = item;
+  head.lastChild.append(el('div', { className: 'muted' }, (item.file.size / 1024).toFixed(0) + ' KB → ' + (out.length / 1024).toFixed(0) + ' KB'));
+
+  if (before.signs.length) node.append(el('p', { className: 'bad' }, 'Before: ' + before.signs.join('. ') + '.'));
+  else node.append(el('p', {}, 'Before: no known AI markers found.'));
+
+  if (after.signs.length) node.append(el('p', { className: 'bad' }, 'After: still present. ' + after.signs.join('. ') + '. Check the cleaning options.'));
+  else node.append(el('p', { className: 'ok' }, 'After: no known AI markers found.'));
+
+  const removed = present(before).filter(k => !present(after).includes(k));
+  if (hasGps(before) && !hasGps(after)) removed.push('GPS');
+  node.append(el('div', {}, 'Removed: ' + (removed.join(', ') || 'no whole blocks')));
+  node.append(el('div', {}, 'Remaining: ' + (present(after).join(', ') || 'none')));
+  node.append(el('div', { className: item.intact ? 'ok' : 'bad' },
+    item.intact ? 'Image data is byte-identical (no recompression).' : 'Image data differs. Do not use this copy.'));
+  for (const p of new Set([...before.problems, ...after.problems])) node.append(el('div', { className: 'bad' }, p));
+
+  if (item.intact) {
+    const row = el('div', { className: 'row' });
+    if (canShare([item.outFile])) row.append(el('button', { className: 'primary', textContent: 'Share', onclick: () => share([item.outFile]) }));
+    row.append(el('a', { className: 'btn', href: item.outUrl, download: item.outFile.name }, 'Download'));
+    node.append(row);
+  }
+  node.append(viewer('Before', before), viewer('After', after));
+  return node;
+}
+
+const canShare = files => !!(navigator.canShare && navigator.canShare({ files }));
+const share = files => navigator.share({ files }).catch(e => { if (e.name !== 'AbortError') alert('Sharing failed: ' + e.message); });
+const good = () => items.filter(i => i.intact);
+
+function run() {
+  const results = $('results');
+  results.textContent = '';
+  const opts = options();
+  for (const item of items) {
+    if (item.outUrl) URL.revokeObjectURL(item.outUrl);
+    item.error = item.outUrl = null;
+    item.intact = false;
+    try {
+      item.before = inspect(item.bytes);
+      item.out = clean(item.bytes, opts);
+      item.after = inspect(item.out);
+      item.intact = sameImage(item.bytes, item.out);
+      item.outFile = new File([item.out], item.file.name.replace(/(\.jpe?g)?$/i, '-clean.jpg'), { type: 'image/jpeg' });
+      item.outUrl = URL.createObjectURL(item.outFile);
+    } catch (e) {
+      item.error = e.message;
+    }
+    results.append(card(item));
+  }
+  $('actions').hidden = good().length < 2;
+  $('shareAll').hidden = !good().length || !canShare(good().map(i => i.outFile));
+}
+
+$('files').onchange = async event => {
+  const files = [...event.target.files];
+  if (!files.length) return;
+  items.forEach(i => { URL.revokeObjectURL(i.url); if (i.outUrl) URL.revokeObjectURL(i.outUrl); });
+  items = await Promise.all(files.map(async file => ({
+    file, url: URL.createObjectURL(file), bytes: new Uint8Array(await file.arrayBuffer()),
+  })));
+  run();
+  event.target.value = '';
+};
+
+$('shareAll').onclick = () => share(good().map(i => i.outFile));
+$('saveAll').onclick = () => good().forEach((item, k) =>
+  setTimeout(() => el('a', { href: item.outUrl, download: item.outFile.name }).click(), k * 300));
+</script>
+</body>
+</html>
